@@ -23,7 +23,7 @@ from telegram.ext import (
 # ── Configuration ──────────────────────────────────────────────────────────────
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GUIDE_FILE_ID = os.environ.get("GUIDE_FILE_ID", "").strip()  # Optional: reuse existing Telegram file_id
-GUIDE_IMAGE_PATH = Path(__file__).parent / "guide.jpg"
+GUIDE_IMAGE_PATH = Path(__file__).parent / "guide.jpeg"
 
 GAP_PX = int(os.environ.get("GAP_PX", "16"))
 PADDING_PX = int(os.environ.get("PADDING_PX", "16"))
