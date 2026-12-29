@@ -19,11 +19,12 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-GUIDE_FILE_ID = os.environ.get("GUIDE_FILE_ID", "").strip()  # Optional: reuse existing Telegram file_id
-GUIDE_IMAGE_PATH = Path(__file__).parent / "guide.jpeg"
+GUIDE_FILE_ID = os.environ.get("GUIDE_FILE_ID", "").strip()
+BASE_DIR = Path(__file__).parent
 
 GAP_PX = int(os.environ.get("GAP_PX", "16"))
 PADDING_PX = int(os.environ.get("PADDING_PX", "16"))
@@ -33,6 +34,7 @@ MANILA_TZ = ZoneInfo("Asia/Manila")
 
 # Telegram bot upload ceiling safety
 MAX_PNG_BYTES = 45 * 1024 * 1024
+HIGH_COMPRESS_THRESHOLD = 8 * 1024 * 1024  # Re-compress losslessly if PNG > 8 MB
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -40,13 +42,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# In-memory state (zero Drive clutter, instant cleanup)
 pending_images: dict[tuple[int, int], dict] = {}
 user_locks: dict[tuple[int, int], asyncio.Lock] = defaultdict(asyncio.Lock)
 cached_guide_file_id: str | None = GUIDE_FILE_ID or None
 
 
-# ── Optional Health Check Server (keeps Render Free Web Service alive) ─────────
+# ── Optional Health Check Server (Render Free Web Service compatibility) ───────
 class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -55,7 +56,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"OK - Auto-Collage Bot Running")
 
     def log_message(self, format, *args):
-        return  # Keep logs clean
+        return
 
 
 def start_health_server_if_needed() -> None:
@@ -64,20 +65,23 @@ def start_health_server_if_needed() -> None:
         return
     try:
         server = HTTPServer(("0.0.0.0", int(port)), _HealthHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
         logger.info("Health server listening on port %s", port)
     except Exception as exc:
         logger.warning("Could not start health server: %s", exc)
 
 
+# ── Find /start infographic regardless of jpg/jpeg/png ─────────────────────────
+def find_guide_image() -> Path | None:
+    for name in ("guide.jpg", "guide.jpeg", "guide.png", "GUIDE.jpg", "GUIDE.png"):
+        p = BASE_DIR / name
+        if p.exists():
+            return p
+    return None
+
+
 # ── Lossless Pillow Collage Engine ─────────────────────────────────────────────
 def build_collage_png(raw1: bytes, raw2: bytes) -> tuple[io.BytesIO, str]:
-    """
-    Stitches 2 images into a single lossless PNG without cropping or downscaling.
-    - Portrait pair  -> Side-by-side (matched to taller image's height)
-    - Landscape pair -> Stacked top & bottom (matched to wider image's width)
-    """
     with Image.open(io.BytesIO(raw1)) as im1_raw, Image.open(io.BytesIO(raw2)) as im2_raw:
         im1 = ImageOps.exif_transpose(im1_raw).convert("RGBA")
         im2 = ImageOps.exif_transpose(im2_raw).convert("RGBA")
@@ -122,14 +126,17 @@ def build_collage_png(raw1: bytes, raw2: bytes) -> tuple[io.BytesIO, str]:
             canvas.paste(im2, (PADDING_PX, PADDING_PX + nh1 + GAP_PX), im2)
             layout_label = "stacked"
 
-        # Save lossless RGB PNG (smaller file, identical visual quality on white bg)
         rgb = canvas.convert("RGB")
         output = io.BytesIO()
         rgb.save(output, format="PNG", compress_level=6)
-        if output.tell() > MAX_PNG_BYTES:
+
+        # Tighten losslessly if the PNG is heavy, to make Telegram upload fast & reliable
+        if output.tell() > HIGH_COMPRESS_THRESHOLD or output.tell() > MAX_PNG_BYTES:
             output = io.BytesIO()
             rgb.save(output, format="PNG", compress_level=9, optimize=True)
 
+        size_mb = output.tell() / (1024 * 1024)
+        logger.info("Rendered %s PNG: %dx%d (%.2f MB)", layout_label, canvas_w, canvas_h, size_mb)
         output.seek(0)
         return output, layout_label
 
@@ -150,7 +157,7 @@ def extract_image_info(msg) -> dict | None:
             "is_photo": False,
         }
     if msg.photo:
-        best = msg.photo[-1]  # Highest resolution tier
+        best = msg.photo[-1]
         return {
             "file_id": best.file_id,
             "file_name": "screenshot.jpg",
@@ -182,9 +189,10 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_photo(photo=cached_guide_file_id, caption=caption)
         return
 
-    if GUIDE_IMAGE_PATH.exists():
-        with GUIDE_IMAGE_PATH.open("rb") as f:
-            sent = await msg.reply_photo(photo=f, caption=caption)
+    guide_path = find_guide_image()
+    if guide_path:
+        with guide_path.open("rb") as f:
+            sent = await msg.reply_photo(photo=f, caption=caption, read_timeout=60, write_timeout=60)
             if sent.photo:
                 cached_guide_file_id = sent.photo[-1].file_id
         return
@@ -230,7 +238,6 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             first_item = pending_images.pop(key)
 
     if first_item is None:
-        # Skip the "1/2" chatter if user sent a 2-image album at once
         if not msg.media_group_id:
             tip = (
                 "\n(Tip: Send as File instead of Photo to avoid Telegram compression.)"
@@ -241,17 +248,19 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     status = await msg.reply_text("Stitching your lossless HD collage...")
+    step = "download"
 
     try:
-        tg_file1 = await context.bot.get_file(first_item["file_id"])
-        tg_file2 = await context.bot.get_file(media["file_id"])
+        tg_file1 = await context.bot.get_file(first_item["file_id"], read_timeout=60)
+        tg_file2 = await context.bot.get_file(media["file_id"], read_timeout=60)
 
-        raw1 = bytes(await tg_file1.download_as_bytearray())
-        raw2 = bytes(await tg_file2.download_as_bytearray())
+        raw1 = bytes(await tg_file1.download_as_bytearray(read_timeout=120))
+        raw2 = bytes(await tg_file2.download_as_bytearray(read_timeout=120))
 
-        # Offload CPU image stitching to worker thread so event loop stays responsive
+        step = "stitch"
         png_bytes, _layout = await asyncio.to_thread(build_collage_png, raw1, raw2)
 
+        step = "upload"
         stamp = datetime.now(MANILA_TZ).strftime("%Y%m%d_%H%M%S")
         filename = f"collage_{stamp}.png"
 
@@ -266,18 +275,20 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             filename=filename,
             caption=caption,
             disable_content_type_detection=True,
+            read_timeout=120,
+            write_timeout=120,
         )
         try:
             await status.delete()
         except Exception:
             pass
     except Exception as exc:
-        logger.exception("Collage failed")
+        logger.exception("Collage failed at [%s]", step)
         try:
             await status.delete()
         except Exception:
             pass
-        await msg.reply_text(f"Collage failed: {exc}")
+        await msg.reply_text(f"Collage failed [{step}]: {exc}")
 
 
 async def handle_non_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -300,9 +311,18 @@ def main() -> None:
 
     start_health_server_if_needed()
 
+    # Generous timeouts across all Telegram API calls to prevent upload timeouts
+    request = HTTPXRequest(
+        connect_timeout=30.0,
+        read_timeout=120.0,
+        write_timeout=120.0,
+        pool_timeout=30.0,
+    )
+
     app = (
         Application.builder()
         .token(BOT_TOKEN)
+        .request(request)
         .post_init(post_init)
         .build()
     )
@@ -312,7 +332,6 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_image))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_non_image))
 
-    # Automatically drops any stale webhook & queued updates from the old Apps Script setup
     app.run_polling(drop_pending_updates=True, allowed_updates=["message"])
 
 
